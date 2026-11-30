@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "id": "in.sanfire.shield",
+  "name": "Omarchy Shield",
+  "version": "1.0.0",
+  "author": "Santhosh Madhava (SanFire)",
+  "license": "MIT",
+  "description": "Live security, capability, and permission-diff auditor for unsandboxed Omarchy plugins, AI coding agents, and MCP servers.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Shield",
+    "description": "Audit installed Omarchy plugins and local AI/MCP configs for credential access, remote script pipes, outbound hosts, and permission drift across updates.",
+    "category": "Security",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "scanIntervalSec": 300,
+      "auditMcp": true,
+      "alertOnDrift": true
+    },
+    "schema": [
+      {
+        "key": "scanIntervalSec",
+        "type": "integer",
+        "label": "Background scan interval (seconds)",
+        "min": 60,
+        "max": 3600,
+        "step": 60,
+        "defaultValue": 300
+      },
+      {
+        "key": "auditMcp",
+        "type": "boolean",
+        "label": "Audit local AI & MCP configs",
+        "defaultValue": true
+      },
+      {
+        "key": "alertOnDrift",
+        "type": "boolean",
+        "label": "Highlight permission drift on bar",
+        "defaultValue": true
+      }
+    ]
+  }
+}
