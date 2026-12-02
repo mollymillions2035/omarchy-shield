@@ -214,6 +214,7 @@ Panel {
                 width: parent.width
                 visible: root.summary.highCount === 0 && root.summary.reviewCount === 0 && root.summary.driftCount === 0
                 text: "All installed plugins and local AI/MCP configs passed static capability checks with zero permission drift."
+                  + ((root.summary.trustedCount || 0) > 0 ? (" " + root.summary.trustedCount + " trusted plugin(s) excluded from the status.") : "")
                 textFormat: Text.PlainText
                 color: root.dimFg
                 font.family: root.fontFam
@@ -225,7 +226,7 @@ Panel {
                 model: root.pluginList
                 delegate: BorderSurface {
                   required property var modelData
-                  visible: modelData.score >= 10
+                  visible: (modelData.effectiveScore !== undefined ? modelData.effectiveScore : modelData.score) >= 10
                   width: bodyCol.width
                   implicitHeight: visible ? ovPlugCol.implicitHeight + Style.spacing.md * 2 : 0
                   radius: Style.cornerRadius
@@ -244,15 +245,18 @@ Panel {
                       width: parent.width
                       spacing: Style.spacing.sm
                       Text {
-                        text: "[" + modelData.grade + "]"
+                        text: "[" + (modelData.effectiveGrade || modelData.grade) + "]"
                         textFormat: Text.PlainText
-                        color: root.gradeColor(modelData.grade)
+                        color: root.gradeColor(modelData.effectiveGrade || modelData.grade)
                         font.family: root.fontFam
                         font.pixelSize: Style.font.caption
                         font.bold: true
                       }
                       Text {
-                        text: modelData.name + " (" + modelData.score + "/100)"
+                        text: {
+                          var eff = modelData.effectiveScore !== undefined ? modelData.effectiveScore : modelData.score
+                          return modelData.name + " (" + eff + "/100" + (eff !== modelData.score ? (", raw " + modelData.score) : "") + ")"
+                        }
                         textFormat: Text.PlainText
                         color: root.fg
                         font.family: root.fontFam
@@ -360,14 +364,14 @@ Panel {
                       spacing: Style.spacing.sm
 
                       Column {
-                        width: parent.width - Style.space(90)
+                        width: parent.width - Style.space(156)
                         spacing: Style.spacing.xxs
 
                         Text {
                           width: parent.width
-                          text: "[" + modelData.grade + " " + modelData.score + "] " + modelData.name
+                          text: (modelData.trusted ? "[TRUSTED] " : "") + "[" + modelData.grade + " " + modelData.score + "] " + modelData.name
                           textFormat: Text.PlainText
-                          color: root.gradeColor(modelData.grade)
+                          color: modelData.trusted ? root.dimFg : root.gradeColor(modelData.effectiveGrade || modelData.grade)
                           font.family: root.fontFam
                           font.pixelSize: Style.font.bodySmall
                           font.bold: true
@@ -382,6 +386,22 @@ Panel {
                           font.pixelSize: Style.font.caption
                           elide: Text.ElideRight
                         }
+                      }
+
+                      Button {
+                        readonly property bool trustActive: !!modelData.trust && (modelData.trust.state === "trusted" || modelData.trust.state === "partial")
+                        width: Style.space(56)
+                        text: trustActive ? "Untrust" : "Trust"
+                        tooltipText: trustActive
+                          ? "Count this plugin toward the Shield status again"
+                          : "Trust this exact version (sha256:" + modelData.treeHash + "); any file change ends trust"
+                        bordered: true
+                        foreground: root.fg
+                        accent: root.accentCol
+                        fontFamily: root.fontFam
+                        fontSize: Style.font.caption
+                        enabled: !root.isScanning
+                        onClicked: if (root.hostWidget) root.hostWidget.trustPlugin(modelData.id, !trustActive)
                       }
 
                       Button {
@@ -417,6 +437,27 @@ Panel {
                       wrapMode: Text.WordWrap
                     }
 
+                    Text {
+                      width: parent.width
+                      visible: !!modelData.trust
+                      text: {
+                        var t = modelData.trust
+                        if (!t) return ""
+                        var s = t.state === "expired"
+                          ? "Trust expired: files changed since trusted (sha256:" + t.treeHash + " → " + modelData.treeHash + ")"
+                          : t.state === "partial"
+                            ? "Trusted codes: " + t.codes.join(", ") + " · effective " + modelData.effectiveGrade
+                            : "Trusted — excluded from status"
+                        if (t.note) s += " · " + t.note
+                        return s
+                      }
+                      textFormat: Text.PlainText
+                      color: modelData.trust && modelData.trust.state === "expired" ? root.accentCol : root.dimFg
+                      font.family: root.fontFam
+                      font.pixelSize: Style.font.caption
+                      wrapMode: Text.WordWrap
+                    }
+
                     Column {
                       width: parent.width
                       visible: isExpanded
@@ -438,9 +479,9 @@ Panel {
                         delegate: Text {
                           required property var modelData
                           width: plugCardCol.width
-                          text: "• [" + modelData.severity + "] " + modelData.code + " (" + modelData.file + ":" + modelData.line + ") — " + modelData.label
+                          text: "• [" + modelData.severity + "] " + modelData.code + " (" + modelData.file + ":" + modelData.line + ") — " + modelData.label + (modelData.trusted ? " (trusted)" : "")
                           textFormat: Text.PlainText
-                          color: root.gradeColor(modelData.severity)
+                          color: modelData.trusted ? root.dimFg : root.gradeColor(modelData.severity)
                           font.family: root.fontFam
                           font.pixelSize: Style.font.caption
                           wrapMode: Text.WordWrap

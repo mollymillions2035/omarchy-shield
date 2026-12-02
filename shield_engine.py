@@ -30,6 +30,15 @@ SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", "tests", "t
 VALID_PLUGIN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 URL_RE = re.compile(r"https?://[A-Za-z0-9._~:/?#\[\]@!$&()*+;=%-]+")
 VERSION_PIN_RE = re.compile(r"@\d+\.\d+")
+# XML namespace declarations (xmlns="http://www.w3.org/2000/svg") are identifiers, never fetched.
+XMLNS_ATTR_RE = re.compile(r"""\bxmlns(?::[A-Za-z0-9_.-]+)?\s*=\s*(?:"[^"]*"|'[^']*')""")
+# Informational key/value lines in data files (homepage, website, repository, ...).
+DATA_FILE_EXTS = {".json", ".toml", ".yaml", ".yml", ".desktop"}
+METADATA_KEY_RE = re.compile(
+    r"""^\s*["']?(?:homepage|website|repository|repo|bugs|issues|documentation|docs|"""
+    r"""source|license|licence|funding|changelog|author|maintainers?)(?:[_-]?url)?["']?\s*[:=]""",
+    re.IGNORECASE,
+)
 
 # High-precision security capability rules (compiled once, zero obfuscation)
 RULES: list[dict[str, Any]] = [
@@ -115,8 +124,16 @@ RULES: list[dict[str, Any]] = [
 
 BENIGN_HOST_ALLOWLIST = {
     "localhost", "127.0.0.1", "::1", "schemas.omarchy.org", "plugins.omarchy.org",
-    "github.com", "omarchy.org", "qt.io",
+    "github.com", "omarchy.org", "qt.io", "www.w3.org", "w3.org",
 }
+
+# Codes a user may trust individually (`trust <id> --code CODE`).
+TRUSTABLE_CODES = {r["code"] for r in RULES} | {"SYMLINK_VIOLATION", "OPAQUE_BINARY"}
+WEIGHT_MAP: dict[str, int] = {r["code"]: r["weight"] for r in RULES}
+WEIGHT_MAP["SYMLINK_VIOLATION"] = 30
+WEIGHT_MAP["OPAQUE_BINARY"] = 30
+INVALID_MANIFEST_WEIGHT = 15
+TRUST_NOTE_MAX = 200
 
 SECRET_ENV_HINT_RE = re.compile(
     r"(?:KEY|TOKEN|SECRET|PASS|PWD|AUTH|CREDENTIAL|COOKIE|PRIVATE|BEARER|PAT)",
@@ -212,6 +229,25 @@ def _grade_from_score(score: int) -> str:
     return "CLEAN"
 
 
+def _score_codes(codes: set[str] | list[str], manifest_valid: bool) -> int:
+    score = sum(WEIGHT_MAP.get(code, 10) for code in codes)
+    if not manifest_valid:
+        score += INVALID_MANIFEST_WEIGHT
+    return min(100, score)
+
+
+def _extract_hosts(line: str) -> set[str]:
+    hosts: set[str] = set()
+    for u in URL_RE.findall(XMLNS_ATTR_RE.sub("", line)):
+        try:
+            host = (urlparse(u).hostname or "").lower()
+        except ValueError:
+            host = ""
+        if host and host not in BENIGN_HOST_ALLOWLIST and not host.endswith(".local"):
+            hosts.add(host)
+    return hosts
+
+
 def audit_plugin(plugin_dir: Path, disabled_set: set[str]) -> dict[str, Any]:
     manifest_path = plugin_dir / "manifest.json"
     manifest: dict[str, Any] = {}
@@ -237,6 +273,7 @@ def audit_plugin(plugin_dir: Path, disabled_set: set[str]) -> dict[str, Any]:
     findings: list[dict[str, Any]] = []
     seen_rule_codes: set[str] = set()
     external_hosts: set[str] = set()
+    metadata_hosts: dict[str, tuple[str, int, str]] = {}
     file_hashes: dict[str, str] = {}
     symlink_paths: list[str] = []
     binary_paths: list[str] = []
@@ -283,13 +320,13 @@ def audit_plugin(plugin_dir: Path, disabled_set: set[str]) -> dict[str, Any]:
             for lineno, line in enumerate(content.splitlines(), start=1):
                 if _is_comment_line(line, ext):
                     continue
-                for u in URL_RE.findall(line):
-                    try:
-                        host = (urlparse(u).hostname or "").lower()
-                    except ValueError:
-                        host = ""
-                    if host and host not in BENIGN_HOST_ALLOWLIST and not host.endswith(".local"):
-                        external_hosts.add(host)
+                line_hosts = _extract_hosts(line)
+                if line_hosts and ext in DATA_FILE_EXTS and METADATA_KEY_RE.match(line):
+                    # e.g. `website = 'https://...'` in a build config: informational, never fetched.
+                    for host in line_hosts:
+                        metadata_hosts.setdefault(host, (rel, lineno, line.strip()[:110]))
+                else:
+                    external_hosts.update(line_hosts)
 
                 for rule in RULES:
                     if rule["pattern"].search(line):
@@ -338,15 +375,19 @@ def audit_plugin(plugin_dir: Path, disabled_set: set[str]) -> dict[str, Any]:
             "snippet": ", ".join(sorted(external_hosts)[:4]),
         })
 
-    score = 0
-    weight_map = {r["code"]: r["weight"] for r in RULES}
-    weight_map["SYMLINK_VIOLATION"] = 30
-    weight_map["OPAQUE_BINARY"] = 30
-    for code in seen_rule_codes:
-        score += weight_map.get(code, 10)
-    if not manifest_valid:
-        score += 15
-    score = min(100, score)
+    # Hosts seen only in metadata fields are reported for visibility but never scored.
+    for host in sorted(set(metadata_hosts) - external_hosts)[:3]:
+        mfile, mline, msnippet = metadata_hosts[host]
+        findings.append({
+            "code": "METADATA_URL",
+            "severity": "INFO",
+            "label": f"Metadata-only URL ({host}), not scored",
+            "file": mfile,
+            "line": mline,
+            "snippet": msnippet,
+        })
+
+    score = _score_codes(seen_rule_codes, manifest_valid)
 
     # Sort findings HIGH -> MEDIUM -> LOW -> INFO
     sev_rank = {"HIGH": 0, "MEDIUM": 1, "LOW": 2, "INFO": 3}
@@ -379,6 +420,12 @@ def audit_plugin(plugin_dir: Path, disabled_set: set[str]) -> dict[str, Any]:
         "treeHash": digest_hash,
         "gitRemote": git_info["remote"],
         "gitCommit": git_info["commit"],
+        "metadataHosts": sorted(set(metadata_hosts) - external_hosts),
+        # Defaults until apply_trust() runs; effective* is what counts toward status.
+        "trusted": False,
+        "trust": None,
+        "effectiveScore": score,
+        "effectiveGrade": _grade_from_score(score),
     }
 
 
@@ -526,9 +573,9 @@ def compute_drift(
         if pid not in base_plugins:
             drift.append({
                 "kind": "NEW_PLUGIN",
-                "severity": "MEDIUM" if p["score"] < 25 else "HIGH",
+                "severity": "MEDIUM" if p.get("effectiveScore", p["score"]) < 25 else "HIGH",
                 "target": pid,
-                "detail": f"New plugin installed (grade {p['grade']}, v{p['version']})",
+                "detail": f"New plugin installed (grade {p.get('effectiveGrade', p['grade'])}, v{p['version']})",
             })
             continue
         prev = base_plugins[pid]
@@ -625,6 +672,159 @@ def save_baseline(state_dir: Path, plugins: list[dict[str, Any]], mcps: list[dic
     return bp
 
 
+class TrustStoreError(Exception):
+    pass
+
+
+def _trust_path(state_dir: Path) -> Path:
+    return state_dir / "trusted.json"
+
+
+def load_trust(state_dir: Path, strict: bool = False) -> dict[str, Any]:
+    """Load trusted.json. A missing or malformed file means "nothing trusted" for
+    scans; with strict=True a malformed file raises so we never overwrite user edits."""
+    tp = _trust_path(state_dir)
+    empty: dict[str, Any] = {"schemaVersion": SCHEMA_VERSION, "plugins": {}}
+    if not tp.is_file():
+        return empty
+    try:
+        data = json.loads(tp.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("plugins", {}), dict):
+            raise ValueError("expected {\"plugins\": {...}}")
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise TrustStoreError(f"{tp} is not valid trust JSON ({exc}); fix or remove it") from exc
+        return empty
+    data.setdefault("plugins", {})
+    return data
+
+
+def save_trust(state_dir: Path, data: dict[str, Any]) -> Path:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    tp = _trust_path(state_dir)
+    tmp = tp.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, tp)
+    return tp
+
+
+def apply_trust(plugins: list[dict[str, Any]], trust: dict[str, Any]) -> None:
+    """Annotate plugins with trust state and effective score/grade.
+
+    Trust only applies while the plugin's treeHash matches the hash recorded when it
+    was trusted; any file change expires it and the plugin is graded normally again.
+    An entry with "codes" ignores only those finding codes; without it, the whole
+    plugin is excluded from the overall status.
+    """
+    entries = trust.get("plugins") or {}
+    for p in plugins:
+        entry = entries.get(p["id"])
+        p["trusted"] = False
+        p["trust"] = None
+        p["effectiveScore"] = p["score"]
+        p["effectiveGrade"] = p["grade"]
+        for f in p["findings"]:
+            f.pop("trusted", None)
+        if not isinstance(entry, dict):
+            continue
+        raw_codes = entry.get("codes")
+        codes = sorted({str(c) for c in raw_codes}) if isinstance(raw_codes, list) else []
+        trusted_hash = str(entry.get("treeHash") or "")
+        active = bool(trusted_hash) and trusted_hash == p["treeHash"]
+        p["trust"] = {
+            "state": ("partial" if codes else "trusted") if active else "expired",
+            "treeHash": trusted_hash,
+            "codes": codes,
+            "note": str(entry.get("note") or "")[:TRUST_NOTE_MAX],
+            "trustedAt": str(entry.get("trustedAt") or ""),
+        }
+        if not active:
+            continue
+        if codes:
+            remaining = set(p["capabilities"]) - set(codes)
+            p["effectiveScore"] = _score_codes(remaining, p["manifestValid"])
+            p["effectiveGrade"] = _grade_from_score(p["effectiveScore"])
+            for f in p["findings"]:
+                if f["code"] in codes or (f["code"] == "METADATA_URL" and "OUTBOUND_NETWORK" in codes):
+                    f["trusted"] = True
+        else:
+            p["trusted"] = True
+            p["effectiveScore"] = 0
+            p["effectiveGrade"] = "TRUSTED"
+            for f in p["findings"]:
+                f["trusted"] = True
+
+
+def _find_plugin_dir(plugins_dir: Path, plugin_id: str) -> Path | None:
+    if not plugins_dir.is_dir():
+        return None
+    for entry in sorted(plugins_dir.iterdir()):
+        if not entry.is_dir() or entry.name.startswith("."):
+            continue
+        pid = entry.name
+        mp = entry / "manifest.json"
+        if mp.is_file():
+            try:
+                pid = str(json.loads(mp.read_text(encoding="utf-8")).get("id") or entry.name)
+            except (OSError, ValueError, AttributeError):
+                pass
+        if pid == plugin_id:
+            return entry
+    return None
+
+
+def trust_plugin(
+    plugins_dir: Path,
+    state_dir: Path,
+    plugin_id: str,
+    note: str = "",
+    codes: list[str] | None = None,
+    home: Path | None = None,
+) -> dict[str, Any]:
+    if not VALID_PLUGIN_ID_RE.match(plugin_id) or ".." in plugin_id:
+        return {"ok": False, "error": f"invalid plugin id: {plugin_id}"}
+    codes = sorted({c.strip().upper() for c in (codes or []) if c.strip()})
+    unknown = [c for c in codes if c not in TRUSTABLE_CODES]
+    if unknown:
+        return {"ok": False, "error": "unknown finding code(s): " + ", ".join(unknown)
+                + " (valid: " + ", ".join(sorted(TRUSTABLE_CODES)) + ")"}
+    pdir = _find_plugin_dir(plugins_dir, plugin_id)
+    if pdir is None:
+        return {"ok": False, "error": f"plugin not installed: {plugin_id}"}
+    try:
+        data = load_trust(state_dir, strict=True)
+    except TrustStoreError as exc:
+        return {"ok": False, "error": str(exc)}
+    audited = audit_plugin(pdir, _read_omarchy_disabled_set(home or Path.home()))
+    entry: dict[str, Any] = {
+        "treeHash": audited["treeHash"],
+        "version": audited["version"],
+        "trustedAt": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "note": " ".join(note.split())[:TRUST_NOTE_MAX],
+    }
+    if codes:
+        entry["codes"] = codes
+    data["schemaVersion"] = SCHEMA_VERSION
+    data["plugins"][plugin_id] = entry
+    tp = save_trust(state_dir, data)
+    return {"ok": True, "id": plugin_id, "action": "trust", "treeHash": audited["treeHash"],
+            "codes": codes, "path": str(tp)}
+
+
+def untrust_plugin(state_dir: Path, plugin_id: str) -> dict[str, Any]:
+    if not VALID_PLUGIN_ID_RE.match(plugin_id) or ".." in plugin_id:
+        return {"ok": False, "error": f"invalid plugin id: {plugin_id}"}
+    try:
+        data = load_trust(state_dir, strict=True)
+    except TrustStoreError as exc:
+        return {"ok": False, "error": str(exc)}
+    if plugin_id not in data["plugins"]:
+        return {"ok": False, "error": f"plugin is not trusted: {plugin_id}"}
+    del data["plugins"][plugin_id]
+    tp = save_trust(state_dir, data)
+    return {"ok": True, "id": plugin_id, "action": "untrust", "path": str(tp)}
+
+
 def run_scan(
     plugins_dir: Path,
     home: Path,
@@ -638,7 +838,8 @@ def run_scan(
         for entry in sorted(plugins_dir.iterdir()):
             if entry.is_dir() and not entry.name.startswith("."):
                 plugins.append(audit_plugin(entry, disabled_set))
-    plugins.sort(key=lambda p: (-p["score"], p["id"]))
+    apply_trust(plugins, load_trust(state_dir))
+    plugins.sort(key=lambda p: (-p["effectiveScore"], -p["score"], p["id"]))
 
     mcps = audit_mcp_configs(home) if audit_mcp else []
     mcps.sort(key=lambda m: (-m["score"], m["id"]))
@@ -646,8 +847,10 @@ def run_scan(
     baseline = load_baseline(state_dir)
     drift = compute_drift(plugins, mcps, baseline)
 
-    high_count = sum(1 for p in plugins if p["grade"] == "HIGH") + sum(1 for m in mcps if m["grade"] == "HIGH")
-    review_count = sum(1 for p in plugins if p["grade"] == "REVIEW") + sum(1 for m in mcps if m["grade"] == "REVIEW")
+    # Trusted plugins (or trusted finding codes) do not count toward the overall status.
+    high_count = sum(1 for p in plugins if p["effectiveGrade"] == "HIGH") + sum(1 for m in mcps if m["grade"] == "HIGH")
+    review_count = sum(1 for p in plugins if p["effectiveGrade"] == "REVIEW") + sum(1 for m in mcps if m["grade"] == "REVIEW")
+    trusted_count = sum(1 for p in plugins if p["trust"] and p["trust"]["state"] in {"trusted", "partial"})
     drift_high = sum(1 for d in drift if d["severity"] == "HIGH")
 
     if high_count > 0 or drift_high > 0:
@@ -670,6 +873,7 @@ def run_scan(
             "mcpCount": len(mcps),
             "highCount": high_count,
             "reviewCount": review_count,
+            "trustedCount": trusted_count,
             "driftCount": len(drift),
             "alertTotal": high_count + len(drift),
         },
@@ -687,16 +891,27 @@ def export_markdown_report(result: dict[str, Any], out_path: Path) -> Path:
         "",
         f"- **Overall Status:** `{result['status']}` (`{result['elapsedMs']} ms`)",
         f"- **Plugins Audited:** `{s['pluginCount']}` | **AI/MCP Entries:** `{s['mcpCount']}`",
-        f"- **High Risk:** `{s['highCount']}` | **Review:** `{s['reviewCount']}` | **Permission Drift:** `{s['driftCount']}`",
+        f"- **High Risk:** `{s['highCount']}` | **Review:** `{s['reviewCount']}` | **Trusted:** `{s.get('trustedCount', 0)}` | **Permission Drift:** `{s['driftCount']}`",
         f"- **Baseline Pinned:** `{result['baselinePinned']}` ({result['baselinePinnedAt'] or 'not pinned'})",
         "",
         "## Installed Plugins",
     ]
     for p in result["plugins"]:
         caps = ", ".join(p["capabilities"]) or "none"
-        lines.append(f"- **{p['name']}** (`{p['id']}` v{p['version']}) — `{p['grade']}` (`{p['score']}/100`) | capabilities: `{caps}`")
+        trust = p.get("trust") or {}
+        badge = ""
+        if trust.get("state") == "trusted":
+            badge = " | **TRUSTED**"
+        elif trust.get("state") == "partial":
+            badge = f" | **TRUSTED** codes `{', '.join(trust['codes'])}` (effective `{p['effectiveGrade']}`)"
+        elif trust.get("state") == "expired":
+            badge = " | trust expired (files changed)"
+        if badge and trust.get("note"):
+            badge += f" — {trust['note']}"
+        lines.append(f"- **{p['name']}** (`{p['id']}` v{p['version']}) — `{p['grade']}` (`{p['score']}/100`) | capabilities: `{caps}`{badge}")
         for f in p["findings"][:5]:
-            lines.append(f"  - `[{f['severity']}]` `{f['code']}` at `{f['file']}:{f['line']}` — {f['label']}")
+            mark = " (trusted)" if f.get("trusted") else ""
+            lines.append(f"  - `[{f['severity']}]` `{f['code']}` at `{f['file']}:{f['line']}` — {f['label']}{mark}")
     lines.append("")
     lines.append("## AI & MCP Capabilities (Secret Values Always Redacted)")
     for m in result["mcps"]:
@@ -749,6 +964,18 @@ def main(argv: list[str] | None = None) -> int:
         if name == "export":
             p.add_argument("--out", default="")
 
+    for name in ("trust", "untrust"):
+        p = sub.add_parser(name, help=f"{name} a plugin's current tree hash" if name == "trust" else "remove a plugin's trust entry")
+        p.add_argument("id")
+        p.add_argument("--plugins-dir", default="")
+        p.add_argument("--home", default="")
+        p.add_argument("--state-dir", default="")
+        p.add_argument("--no-mcp", action="store_true")
+        if name == "trust":
+            p.add_argument("--note", default="")
+            p.add_argument("--code", action="append", default=[], metavar="CODE",
+                           help="trust only this finding code (repeatable); default trusts the whole plugin")
+
     t = sub.add_parser("toggle")
     t.add_argument("--id", required=True)
     t.add_argument("--action", required=True, choices=["enable", "disable"])
@@ -762,6 +989,20 @@ def main(argv: list[str] | None = None) -> int:
     home = Path(args.home).expanduser() if args.home else Path.home()
     plugins_dir = Path(args.plugins_dir).expanduser() if args.plugins_dir else (home / ".config" / "omarchy" / "plugins")
     state_dir = Path(args.state_dir).expanduser() if args.state_dir else (home / ".local" / "state" / "omarchy-shield")
+
+    if args.cmd in {"trust", "untrust"}:
+        if args.cmd == "trust":
+            res = trust_plugin(plugins_dir, state_dir, args.id, note=args.note, codes=args.code, home=home)
+        else:
+            res = untrust_plugin(state_dir, args.id)
+        if not res["ok"]:
+            print(json.dumps(res))
+            return 1
+        # Return a fresh full scan (like `approve`) so the panel updates in one round trip.
+        result = run_scan(plugins_dir, home, state_dir, audit_mcp=not args.no_mcp)
+        result["trustAction"] = res
+        print(json.dumps(result))
+        return 0
 
     result = run_scan(plugins_dir, home, state_dir, audit_mcp=not args.no_mcp)
 

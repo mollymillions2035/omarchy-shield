@@ -80,6 +80,18 @@ BarWidget {
     actionProc.running = true
   }
 
+  function trustPlugin(pluginId, trustIt) {
+    if (actionProc.running) return
+    root.scanning = true
+    root.statusNotice = (trustIt ? "Trusting " : "Removing trust for ") + pluginId + "..."
+    actionProc.pendingKind = "trust"
+    var args = root.buildArgs(trustIt ? "trust" : "untrust")
+    args.push(String(pluginId))
+    if (trustIt) args.push("--note", "Trusted from Shield panel")
+    actionProc.command = args
+    actionProc.running = true
+  }
+
   function togglePlugin(pluginId, enableIt) {
     if (actionProc.running) return
     var verb = enableIt ? "enable" : "disable"
@@ -145,6 +157,13 @@ BarWidget {
               ? ((parsed.action === "enable" ? "Enabled " : "Disabled ") + parsed.id)
               : (parsed.error || "Toggle failed")
             if (parsed.ok) Qt.callLater(root.runScan)
+          } else if (actionProc.pendingKind === "trust") {
+            if (parsed.trustAction) {
+              root.scanData = parsed
+              root.statusNotice = (parsed.trustAction.action === "trust" ? "Trusted " : "Untrusted ") + parsed.trustAction.id
+            } else {
+              root.statusNotice = parsed.error || "Trust update failed"
+            }
           }
         } catch (err) {
           root.statusNotice = "Action parse error"
